@@ -1,7 +1,7 @@
 # HASM-Rec
 Source code and dataset
 
-S. N. Anjiri, D. Ding and B. Shen and Y. Sun, "HASM-Rec: Adaptive Hypergraph Refinement and Accessibility-Aware Sequential Modeling for Cold-Start Next-POI Recommendation," submitted to Information Sciences.
+S. N. Anjiri, D. Ding and B. Shen, "HASM-Rec: Adaptive Hypergraph Refinement and Accessibility-Aware Sequential Modeling for Cold-Start Next-POI Recommendation," submitted to Information Sciences.
 
 # Requirements
 
