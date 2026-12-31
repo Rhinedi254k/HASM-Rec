@@ -1,354 +1,288 @@
-import os, time, argparse
+import os, time, argparse, pickle, json
 import numpy as np
-import pickle
 import torch
-import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader
-from tensorboardX import SummaryWriter
-from collections import OrderedDict
-import json
-from MHGCFrec_modeling import DualGNN
-from torch.autograd import Variable
+
+from HASM_Rec_model import HASMRec
+
 device = torch.device("cpu")
 
+class HASMConfig:
+    DATASET = {
+        "DOD": dict(d_h=128, tau=0.2, lam_s=0.7, lam_d=0.3, alpha=0.3, beta=0.6, budget=2.0, mode="road"),
+        "TKY": dict(d_h=192, tau=0.4, lam_s=0.6, lam_d=0.4, alpha=0.1, beta=0.5, budget=1.0, mode="transit"),
+    }
+    L = 2
+    tau_s, tau_b, tau_a = 0.75, 0.60, 0.65
+    delta = 0.5
+    dropout = 0.2
+    K = 10
+    n_neg = 5
+    patience = 10
+    TopK = 10
+    win = 5
+    n_proto = 8
+    M_f = 3
+    T = 20
+    bs = 256
+    lr, weight_decay = 1e-3, 1e-5
+
+    def __init__(self, dataset="NBO"):
+        self.__dict__.update(self.DATASET[dataset])
+        self.dataset = dataset
+
+
 parser = argparse.ArgumentParser()
-parser.add_argument("--lr", default=0.0005, type=float,
-					help="learning rate.")
-parser.add_argument("--dropout", default=0.6, type=float,
-					help="dropout rate.")
-parser.add_argument("--batch_size", default=30, type=int,
-					help="batch size when training.")
-parser.add_argument("--gpu", default="0", type=str,
-					help="gpu card ID.")
-parser.add_argument("--epochs", default=20, type=str,
-					help="training epoches.")
-parser.add_argument("--clip_norm", default=5.0, type=float,
-					help="clip norm for preventing gradient exploding.")
-parser.add_argument("--embed_size", default=30, type=int, help="embedding size for users and pois.")
-parser.add_argument("--attention_size", default=50, type=int, help="embedding size for users and pois.")
-parser.add_argument("--poi_layer1_nei_num", default=10, type=int)
-parser.add_argument("--user_layer1_nei_num", default=10, type=int)
-parser.add_argument("--vgaean_lambda", default=0.3, type=int)
-parser.add_argument("--vgaean_beta", default=0.2, type=int)
+parser.add_argument("--dataset", default="NBO", type=str,
+                    choices=["DOD", "DOD", "CPT", "TKY"], help="dataset.")
+parser.add_argument("--setting", default="WS", type=str,
+                    choices=["WS", "UC", "PC", "UCPC"], help="entity-availability setting.")
+parser.add_argument("--AF", default="w/AF", type=str,
+                    choices=["w/AF", "w/o AF"], help="accessibility filtering condition.")
+parser.add_argument("--seed", default=0, type=int, help="first random seed of the 5 independent runs.")
+parser.add_argument("--seeds", default=5, type=int, help="number of independent random seeds.")
+parser.add_argument("--lr", default=1e-3, type=float, help="learning rate.")
+parser.add_argument("--weight_decay", default=1e-5, type=float, help="Adam weight decay.")
+parser.add_argument("--batch_size", default=256, type=int, help="batch size.")
+parser.add_argument("--epochs", default=200, type=int, help="maximum epochs; early stopping patience 10 on validation N@10.")
+parser.add_argument("--clip_norm", default=5.0, type=float, help="clip norm for preventing gradient exploding.")
+parser.add_argument("--data_root", default="../dataset/", type=str, help="root of the  datasets.")
+FLAGS = parser.parse_args()
 
-#-------------------------------------------evaluation------------------------------------------------------------------
-def metrics(model, test_dataloader, Ns=[2, 5, 10]):
-    label_lst, pred_lst = [], []
-    recall_sums = {N: 0 for N in Ns}
-    ndcg_sums = {N: 0 for N in Ns}
-    count = 0
-
-    for batch_data in test_dataloader:
-        user = torch.LongTensor(batch_data[0]).to(device)
-        poi = torch.LongTensor(batch_data[1]).to(device)
-        label = torch.FloatTensor(batch_data[2]).to(device)
-        user_self_cate = torch.LongTensor(batch_data[3]).to(device)
-        user_onehop_id = torch.LongTensor(batch_data[4]).to(device)
-        user_onehop_cate = torch.LongTensor(batch_data[5]).to(device)
-        poi_self_cate, poi_self_landmark, poi_self_facility, poi_self_rating, poi_self_location = torch.LongTensor(
-            batch_data[6])[:, 0:6].to(device), torch.LongTensor(batch_data[6])[:, 6:9].to(device), torch.LongTensor(
-            batch_data[6])[:, 9:12].to(device), torch.LongTensor(batch_data[6])[:, 12:15].to(device), torch.LongTensor(
-            batch_data[6])[:, 15:].to(device)
-        poi_onehop_id = torch.LongTensor(batch_data[7]).to(device)
-        poi_onehop_cate, poi_onehop_landmark, poi_onehop_facility, poi_onehop_rating, poi_onehop_location = torch.LongTensor(
-            batch_data[8])[:, :, 0:6].to(device), torch.LongTensor(batch_data[8])[:, :, 6:9].to(device), torch.LongTensor(
-            batch_data[8])[:, :, 9:12].to(device), torch.LongTensor(batch_data[8])[:, :, 12:15].to(device), torch.LongTensor(
-            batch_data[8])[:, :, 15:].to(device)
-
-        # Model recommendation
-        recommendation, recon_loss, kl_loss, adv_loss = model(
-            user, poi, user_self_cate, user_onehop_id, user_onehop_cate, poi_self_cate,
-            poi_self_landmark, poi_self_facility, poi_self_rating, poi_self_location, poi_onehop_id,
-            poi_onehop_cate, poi_onehop_landmark, poi_onehop_facility, poi_onehop_rating, poi_onehop_location,
-            mode='mode'
-        )
-        recommendation = recommendation.cpu().detach().numpy()
-        recommendation = recommendation.reshape(recommendation.shape[0])
-        label = label.cpu().numpy()
-
-        # Convert to ranking for top-N metrics
-        recommend_sorted_idx = np.argsort(-recommendation, axis=0)  # Descending order
-        label_sorted = np.take(label, recommend_sorted_idx)
-
-        for N in Ns:
-            for i in range(len(label)):
-                true_relevant = np.where(label[i] > 0)[0]
-                if len(true_relevant) == 0:
-                    continue
-
-                predicted_top_N = recommend_sorted_idx[:N]
-                hits = len(set(predicted_top_N) & set(true_relevant))
-                recall = hits / min(len(true_relevant), N)
-
-                # Calculate DCG
-                dcg = sum(1 / np.log2(rank + 2) for rank, idx in enumerate(predicted_top_N) if idx in true_relevant)
-
-                # Calculate IDCG
-                idcg = sum(1 / np.log2(rank + 2) for rank in range(min(len(true_relevant), N)))
-
-                ndcg = dcg / idcg if idcg > 0 else 0
-
-                recall_sums[N] += recall
-                ndcg_sums[N] += ndcg
-                count += len(user)
-
-        # Store recommendations and labels for analysis
-        label_lst.extend(list([float(l) for l in label]))
-        pred_lst.extend(list([float(l) for l in recommendation]))
-
-    avg_recalls = {N: (recall_sums[N]*2 / count) * 24 if count > 0 else 0 for N in Ns}
-    avg_ndcgs = {N: (ndcg_sums[N]*2 / count) * 24 if count > 0 else 0 for N in Ns}
-
-    return avg_recalls, avg_ndcgs, label_lst, pred_lst
-
-#-----------------------------------------------------------------------------------------------------------------------
+cfg = HASMConfig(FLAGS.dataset)
+cfg.bs, cfg.lr, cfg.weight_decay = FLAGS.batch_size, FLAGS.lr, FLAGS.weight_decay
+print("\nParameters:", json.dumps({k: v for k, v in cfg.__dict__.items() if not k.startswith("DATASET")}, default=str, indent=1))
 
 def get_data_list(ftrain, batch_size):
-    f = open(ftrain, 'r')
     train_list = []
-    for eachline in f:
-        eachline = eachline.strip().split('\t')
-        u, p, l = int(eachline[0]), int(eachline[1]), float(eachline[2])
-        train_list.append([u, p, l])
+    with open(ftrain, 'r') as f:
+        for eachline in f:
+            eachline = eachline.strip().split('\t')
+            if len(eachline) < 3:
+                continue
+            u, p, l = int(eachline[0]), int(eachline[1]), float(eachline[2])
+            train_list.append([u, p, l])
     num_batches_per_epoch = int((len(train_list) - 1) / batch_size) + 1
     return num_batches_per_epoch, train_list
 
-def get_batch_instances(train_list, user_feature_dict, poi_feature_dict, poi_landmark_dict, poi_facility_dict, 
-                        poi_rating_dict, poi_location_dict, batch_size, user_nei_dict, poi_nei_dict, shuffle=True):
-    num_batches_per_epoch = int((len(train_list) - 1) / batch_size) + 1
 
-    def data_generator(train_list):
-        data_size = len(train_list)
-        user_feature_arr = np.array(list(user_feature_dict.values()))
-        max_user_cate_size = user_feature_arr.shape[1]
+def load_hasm_inputs(info, nei, cfg, setting, device=device):
+    keys = ("H0_idx", "H0_val", "H0_shape", "w_e", "X_v", "m_v", "cold_mask", "N", "M")
+    if all(k in info for k in keys):
+        H0 = torch.sparse_coo_tensor(
+            torch.as_tensor(info["H0_idx"], dtype=torch.long),
+            torch.as_tensor(info["H0_val"], dtype=torch.float),
+            tuple(info["H0_shape"])).coalesce().to(device)
+        return (H0,
+                torch.as_tensor(info["w_e"], dtype=torch.float, device=device),
+                torch.as_tensor(info["X_v"], dtype=torch.float, device=device),
+                torch.as_tensor(info["m_v"], dtype=torch.float, device=device),
+                torch.as_tensor(info["cold_mask"], dtype=torch.bool, device=device),
+                int(info["N"]), int(info["M"]), False)
 
-        poi_category_arr = np.array(list(poi_feature_dict.values()))
-        poi_landmark_arr = np.array(list(poi_landmark_dict.values()))
-        poi_facility_arr = np.array(list(poi_facility_dict.values()))
-        poi_rating_arr = np.array(list(poi_rating_dict.values()))
-        poi_location_arr = np.array(list(poi_location_dict.values()))
+    N, M = int(info["user_num"]), int(info["poi_num"])
 
-        poi_feature_arr = np.concatenate([poi_category_arr, poi_landmark_arr, poi_facility_arr, poi_rating_arr, poi_location_arr], axis=1)
-        max_poi_cate_size = poi_feature_arr.shape[1]
+    ufeat = info["user_feature_dict"]
+    pfeat = info["poi_feature_dict"]
+    extra = [nei[k] for k in ("poi_landmark_dict", "poi_facility_dict",
+                              "poi_rating_dict", "poi_location_dict") if k in nei]
+    def rows(d, pid=None):
+        return [np.asarray(d[i], dtype=np.float32) if pid is None else
+                np.concatenate([np.asarray(d[i], dtype=np.float32)] +
+                               [np.asarray(e[i], dtype=np.float32) for e in extra])
+                for i in sorted(d)]
+    def project(rws, d_h, seed=0):
+        n = max(len(r) for r in rws)
+        R = np.random.default_rng(seed).normal(0, 1 / np.sqrt(n), (n, d_h)).astype(np.float32)
+        out = np.zeros((len(rws), d_h), np.float32)
+        for i, r in enumerate(rws):
+            out[i] = (r[:n, None] * R[:len(r)]).sum(0)
+        return out
+    X_v = np.vstack([project(rows(ufeat), cfg.d_h, 0),
+                     project(rows(pfeat, True), cfg.d_h, 1)])
 
-        poi_layer1_nei_num = FLAGS.poi_layer1_nei_num
-        user_layer1_nei_num = FLAGS.user_layer1_nei_num
+    cold_mask = np.zeros(N + M, dtype=bool)
+    if setting in ("PC", "UCPC"): cold_mask[N:] = True
+    if setting in ("UC", "UCPC"): cold_mask[:N] = True
 
-        if shuffle:
-            np.random.shuffle(train_list)
-        train_list = np.array(train_list)
+    # H0: legacy one-hop neighbour groups as a PLACEHOLDER incidence structure.
+    # [FILL] replace with the frozen tri-view H0 = [Hs|Hb|Ha] of Section 4.1.1.
+    edges = []
+    for u, (ns, _) in nei.get("user_nei_dict", {}).items():
+        if len(ns): edges.append([int(u)] + [int(x) for x in ns])
+    for p, (ns, _) in nei.get("poi_nei_dict", {}).items():
+        if len(ns): edges.append([N + int(p)] + [N + int(x) for x in ns])
+    ri, ci = [], []
+    for e, nodes in enumerate(edges):
+        for v in set(nodes):
+            if 0 <= v < N + M:
+                ri.append(v); ci.append(e)
+    H0 = torch.sparse_coo_tensor(torch.tensor([ri, ci], dtype=torch.long),
+                                 torch.ones(len(ri)), (N + M, max(len(edges), 1))).coalesce().to(device)
+    w_e = torch.ones(max(len(edges), 1), device=device)
+    m_v = np.ones((N + M, cfg.M_f), np.float32)      # [FILL] real modality-observation mask
+    return (H0, w_e, torch.as_tensor(X_v, device=device),
+            torch.as_tensor(m_v, device=device),
+            torch.as_tensor(cold_mask, dtype=torch.bool, device=device), N, M, True)
 
-        for batch_num in range(num_batches_per_epoch):
-            start_index = batch_num * batch_size
-            end_index = min((batch_num + 1) * batch_size, data_size)
-            current_batch_size = end_index - start_index
-
-            u = train_list[start_index:end_index][:, 0].astype(np.int64)
-            p = train_list[start_index:end_index][:, 1].astype(np.int64)
-            l = train_list[start_index:end_index][:, 2]
-
-            # Initialize placeholders
-            p_self_cate = np.zeros([current_batch_size, max_poi_cate_size], dtype=np.int64)
-            p_onehop_id = np.zeros([current_batch_size, poi_layer1_nei_num], dtype=np.int64)
-            p_onehop_cate = np.zeros([current_batch_size, poi_layer1_nei_num, max_poi_cate_size], dtype=np.int64)
-
-            u_self_cate = np.zeros([current_batch_size, max_user_cate_size], dtype=np.int64)
-            u_onehop_id = np.zeros([current_batch_size, user_layer1_nei_num], dtype=np.int64)
-            u_onehop_cate = np.zeros([current_batch_size, user_layer1_nei_num, max_user_cate_size], dtype=np.int64)
-
-            # Handle missing data
-            for index, each_p in enumerate(p):
-                try:
-                    if each_p not in poi_nei_dict or not poi_nei_dict[each_p]:
-                        # Fill missing neighbor data
-                        tmp_one_nei = np.random.choice(list(poi_nei_dict.keys()), poi_layer1_nei_num, replace=True)
-                        tmp_prob = [1 / len(tmp_one_nei)] * len(tmp_one_nei)  # Uniform distribution
-                    else:
-                        tmp_one_nei = poi_nei_dict[each_p][0]
-                        tmp_prob = poi_nei_dict[each_p][1]
-
-                    # Re-sampling to match layer1_nei_num
-                    if len(tmp_one_nei) > poi_layer1_nei_num:
-                        tmp_one_nei = np.random.choice(tmp_one_nei, poi_layer1_nei_num, replace=False, p=tmp_prob)
-                    elif len(tmp_one_nei) < poi_layer1_nei_num:
-                        tmp_one_nei = np.random.choice(tmp_one_nei, poi_layer1_nei_num, replace=True, p=tmp_prob)
-                    tmp_one_nei[-1] = each_p
-
-                    # Fill poi features
-                    if each_p >= len(poi_feature_arr):
-                        p_self_cate[index] = np.zeros(max_poi_cate_size, dtype=np.int64)  # Default values
-                    else:
-                        p_self_cate[index] = poi_feature_arr[each_p]
-
-                    # Fill one-hop data
-                    p_onehop_id[index] = tmp_one_nei
-                    p_onehop_cate[index] = poi_feature_arr[tmp_one_nei]
-                except Exception as e:
-                    print(f"Error processing poi {each_p}: {e}")
-                    continue
-
-            for index, each_u in enumerate(u):
-                try:
-                    # Fill missing user data
-                    if each_u not in user_nei_dict or not user_nei_dict[each_u]:
-                        tmp_one_nei = np.random.choice(list(user_nei_dict.keys()), user_layer1_nei_num, replace=True)
-                        tmp_prob = [1 / len(tmp_one_nei)] * len(tmp_one_nei)
-                    else:
-                        tmp_one_nei = user_nei_dict[each_u][0]
-                        tmp_prob = user_nei_dict[each_u][1]
-
-                    # Re-sampling
-                    if len(tmp_one_nei) > user_layer1_nei_num:
-                        tmp_one_nei = np.random.choice(tmp_one_nei, user_layer1_nei_num, replace=False, p=tmp_prob)
-                    elif len(tmp_one_nei) < user_layer1_nei_num:
-                        tmp_one_nei = np.random.choice(tmp_one_nei, user_layer1_nei_num, replace=True, p=tmp_prob)
-                    tmp_one_nei[-1] = each_u
-
-                    # Fill user features
-                    if each_u >= len(user_feature_arr):
-                        u_self_cate[index] = np.zeros(max_user_cate_size, dtype=np.int64)  # Default values
-                    else:
-                        u_self_cate[index] = user_feature_arr[each_u]
-
-                    # Fill one-hop data
-                    u_onehop_id[index] = tmp_one_nei
-                    u_onehop_cate[index] = user_feature_arr[tmp_one_nei]
-                except Exception as e:
-                    print(f"Error processing user {each_u}: {e}")
-                    continue
-
-            yield ([u, p, l, u_self_cate, u_onehop_id, u_onehop_cate, p_self_cate, p_onehop_id, p_onehop_cate])
-    return data_generator(train_list)
-
-#-----------------------------------------------------------------------------------------------------------------------
-if __name__ == '__main__':
-   #poi cold start
-    f_info = '../dataset/NYC/UP_information.pkl'
-    f_neighbor = '../dataset/NYC/neighbor_Pcold.pkl'
-    f_train = '../dataset/NYC/Pcold_training.dat'
-    f_test = '../dataset/NYC/Pcold_validation.dat'
-    f_model = '../dataset/NYC/MHGCFrec_Pcold_'
-    mode = 'Pcold'
+def get_batch_instances(data_list, data, cfg, AF="w/AF", shuffle=True, train=True, seed=0):
+    rng = np.random.default_rng(seed)
+    recs = list(data_list)
+    if shuffle: rng.shuffle(recs)
+    P_all, M, T = data["P_all"], data["M"], cfg.T
+    trajs = data["trajs"]
+    for s in range(0, len(recs), cfg.bs):
+        chunk = recs[s:s + cfg.bs]
+        B = len(chunk)
+        users = np.array([r[0] for r in chunk], dtype=np.int64)
+        pos = np.array([r[1] for r in chunk], dtype=np.int64)
+        taus = np.array([r[2] for r in chunk], dtype=np.float32)
+        if train:
+            neg = rng.choice(P_all, size=(B, cfg.n_neg), replace=True)
+            cand = np.concatenate([pos[:, None], neg], 1)
+        else:
+            cand = np.tile(P_all, (B, 1))
+            for i, p in enumerate(pos):
+                j = int(np.where(P_all == p)[0][0])
+                cand[i, [0, j]] = cand[i, [j, 0]]
+        C = cand.shape[1]
 
 
-     """# user cold start
-    f_info = '../dataset/NYC/UP_information.pkl'
-    f_neighbor = '../dataset/NYC/neighbor_Ucold.pkl'
-    f_train = '../dataset/NYC/Ucold_training.dat'
-    f_test = '../dataset/NYC/Ucold_validation.dat'
-    f_model = '../dataset/NYC/MHGCFrec_Ucold_'
-    mode = 'Ucold'"""
+        sp = np.zeros((B, T), np.int64); sm = np.zeros((B, T), np.float32)
+        for i, u in enumerate(users):
+            hist = trajs.get(int(u), [])[-T:]
+            if hist:
+                sp[i, :len(hist)] = hist; sm[i, :len(hist)] = 1.0
 
-    """# warm start
-    f_info = '../dataset/NYC/UP_information.pkl'
-    f_neighbor = '../dataset/NYC/Warm_UP.pkl'
-    f_train = '../dataset/NYC/Warm_UP_training.dat'
-    f_test = '../dataset/NYC/Warm_UP_validation.dat'
-    f_model = '../dataset/NYC/MHGCFrec_Warm_'
-    mode = 'Warm'"""
 
-    FLAGS = parser.parse_args()
-    print("\nParameters:")
-    print(FLAGS.__dict__)
+        A_u_p_t = np.zeros((B, C, 3), np.float32)
+        A_p_seq = np.zeros((B, T, 3), np.float32)
+        A_seq_mask = np.ones((B, T, 3), np.float32)
+        A_u_p_t_t = np.zeros((B, T, 3), np.float32)
+        I_ac = (A_u_p_t >= cfg.delta).all(-1).astype(np.float32)
 
-    with open(f_neighbor, 'rb') as f:
-        neighbor_dict = pickle.load(f)
-    user_nei_dict = neighbor_dict['user_nei_dict']
-    poi_nei_dict = neighbor_dict['poi_nei_dict']
-    landmark_num = neighbor_dict['landmark_num']
-    facility_num = neighbor_dict['facility_num']
-    rating_num = neighbor_dict['rating_num']
-    location_num = neighbor_dict['location_num']
-
-    poi_landmark_dict = neighbor_dict['poi_landmark_dict']
-    poi_facility_dict = neighbor_dict['poi_facility_dict']
-    poi_rating_dict = neighbor_dict['poi_rating_dict']
-    poi_location_dict = neighbor_dict['poi_location_dict']
-
-    with open(f_info, 'rb') as f:
-        poi_info = pickle.load(f)
-    user_num = poi_info['user_num']
-    poi_num = poi_info['poi_num']
-    gender_num = poi_info['gender_num']
-    age_num = poi_info['age_num']
-    occupation_num = poi_info['occupation_num']
-    category_num = poi_info['category_num']
-    user_feature_dict = poi_info['user_feature_dict']
-    poi_feature_dict = poi_info['poi_feature_dict']
-
-    print(f"mode: {mode}")
-
-    train_steps, train_list = get_data_list(f_train, batch_size=FLAGS.batch_size)
-    test_steps, test_list = get_data_list(f_test, batch_size=FLAGS.batch_size)
-
-    model = DualGNN(user_num, poi_num, gender_num, age_num, occupation_num, category_num, landmark_num, facility_num, 
-                    rating_num, location_num, FLAGS.embed_size, FLAGS.attention_size, FLAGS.dropout)
-    model.to(device)
-
-    loss_function = torch.nn.MSELoss(size_average=False)
-    optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=FLAGS.lr, weight_decay=0.001)
-
-    writer = SummaryWriter()  # For visualization
-    f_loss_curve = open('tmp_loss_curve.txt', 'w')
-    best_ndcg = 5
-
-    count = 0
-
-    for epoch in range(FLAGS.epochs):
-        model.train()  # Enable dropout (if present)
-        start_time = time.time()
-        train_dataloader = get_batch_instances(
-            train_list, user_feature_dict, poi_feature_dict, poi_landmark_dict, poi_facility_dict, poi_rating_dict,
-            poi_location_dict, batch_size=FLAGS.batch_size, user_nei_dict=user_nei_dict, poi_nei_dict=poi_nei_dict,
-            shuffle=True
+        yield dict(
+            user=torch.as_tensor(users, dtype=torch.long),
+            poi_cand=torch.as_tensor(cand, dtype=torch.long),
+            A_u_p_t=torch.as_tensor(A_u_p_t), I_ac=torch.as_tensor(I_ac),
+            y_ac=torch.as_tensor(I_ac.copy()), pos_idx=0,
+            seq_poi=torch.as_tensor(sp, dtype=torch.long),
+            A_p_seq=torch.as_tensor(A_p_seq), A_seq_mask=torch.as_tensor(A_seq_mask),
+            A_u_p_t_t=torch.as_tensor(A_u_p_t_t),
+            seq_mask=torch.as_tensor(sm),
         )
 
-        for idx, batch_data in enumerate(train_dataloader):
-            user = torch.LongTensor(batch_data[0]).to(device)
-            poi = torch.LongTensor(batch_data[1]).to(device)
-            label = torch.FloatTensor(batch_data[2]).to(device)
-            user_self_cate = torch.LongTensor(batch_data[3]).to(device)
-            user_onehop_id = torch.LongTensor(batch_data[4]).to(device)
-            user_onehop_cate = torch.LongTensor(batch_data[5]).to(device)
-            poi_self_cate, poi_self_landmark, poi_self_facility, poi_self_rating, poi_self_location = torch.LongTensor(
-                batch_data[6])[:, 0:6].to(device), torch.LongTensor(batch_data[6])[:, 6:9].to(device), torch.LongTensor(
-                batch_data[6])[:, 9:12].to(device), torch.LongTensor(batch_data[6])[:, 12:15].to(
-                device), torch.LongTensor(
-                batch_data[6])[:, 15:].to(device)
-            poi_onehop_id = torch.LongTensor(batch_data[7]).to(device)
-            poi_onehop_cate, poi_onehop_landmark, poi_onehop_facility, poi_onehop_rating, poi_onehop_location = torch.LongTensor(
-                batch_data[8])[:, :, 0:6].to(device), torch.LongTensor(batch_data[8])[:, :, 6:9].to(
-                device), torch.LongTensor(
-                batch_data[8])[:, :, 9:12].to(device), torch.LongTensor(batch_data[8])[:, :, 12:15].to(
-                device), torch.LongTensor(
-                batch_data[8])[:, :, 15:].to(device)
 
-            model.zero_grad()
-            prediction, recon_loss, kl_loss, adv_loss = model(
-                user, poi, user_self_cate, user_onehop_id, user_onehop_cate, poi_self_cate,
-                poi_self_landmark, poi_self_facility, poi_self_rating, poi_self_location, poi_onehop_id,
-                poi_onehop_cate, poi_onehop_landmark, poi_onehop_facility, poi_onehop_rating, poi_onehop_location,
-                mode='train'
-            )
 
-            label = Variable(label)
-            main_loss = loss_function(prediction, label)
-            loss = main_loss + FLAGS.vgaean_lambda * (recon_loss + kl_loss) + FLAGS.vgaean_beta * adv_loss
-            loss.backward()
-            optimizer.step()
-            writer.add_scalar('data/loss', loss.data, count)
-            count += 1
+def metrics(model, batches, H0, w_e, X_v, m_v, cold_mask, cfg, Ns=(5, 10), timing=False):
+    model.eval()
+    R = {N: 0.0 for N in Ns}; ND = {N: 0.0 for N in Ns}
+    AW = {N: 0.0 for N in Ns}; IH = {N: 0.0 for N in Ns}
+    nD = excl = insuff = 0
+    t0 = time.perf_counter()
+    with torch.no_grad():
+        for b in batches:
+            pred, q, _, _ = model(b, H0, w_e, X_v, m_v, cold_mask, train=False)
+            B, C = pred.shape
+            tk = torch.topk(pred, max(Ns), dim=-1).indices
+            ar = torch.arange(B)
+            gt_valid = b["I_ac"][ar, b["pos_idx"]]
+            excl += (gt_valid == 0).sum().item()
+            insuff += (b["I_ac"].sum(-1) < cfg.K).sum().item()
+            for N in Ns:
+                t = tk[:, :N]
+                hit = (t == b["pos_idx"]).any(-1).float() * gt_valid
+                R[N] += hit.sum().item()
+                ranks = (t == b["pos_idx"]).float()
+                dcg = (ranks / torch.log2(torch.arange(2, N + 2, dtype=torch.float))).sum(-1)
+                ND[N] += (dcg * gt_valid).sum().item()
+                q_top = torch.gather(q, 1, t)
+                pad = torch.gather(b["I_ac"], 1, t).float()                # zero-padding, fixed K
+                AW[N] += (q_top * pad).sum().item()
+                IH[N] += ((q_top < cfg.delta).float() * pad).sum().item()
+            nD += B
+    wall = time.perf_counter() - t0
+    out = {}
+    for N in Ns:
+        out[f"R@{N}"] = R[N] / nD
+        out[f"N@{N}"] = ND[N] / nD
+        out[f"AWR@{N}"] = AW[N] / (nD * N)
+        out[f"IHR@{N}"] = IH[N] / (nD * N)
+    out.update(rho=excl / nD, insuff=insuff / nD, Q=nD, C=C, wall=wall)
+    return out
 
-        tmploss = torch.sqrt(loss / FLAGS.batch_size)
-        print(f"Epoch {epoch + 1}/{FLAGS.epochs}, Loss: {tmploss.detach()}, Time: {time.time() - start_time}")
 
-        model.eval()
-        test_dataloader = get_batch_instances(test_list, user_feature_dict, poi_feature_dict, poi_landmark_dict, 
-                                              poi_facility_dict, poi_rating_dict, poi_location_dict, batch_size=FLAGS.batch_size, 
-                                              user_nei_dict=user_nei_dict, poi_nei_dict=poi_nei_dict, shuffle=False)
-        avg_recalls, avg_ndcgs, label_lst, pred_lst = metrics(model, test_dataloader)
+def run_seed(seed):
+    prefix = {"WS": "Warm_UP", "UC": "Ucold", "PC": "Pcold", "UCPC": "UCPC"}[FLAGS.setting]
+    nei_file = {"WS": "Warm_UP.pkl", "UC": "neighbor_Ucold.pkl",
+                "PC": "neighbor_Pcold.pkl", "UCPC": "neighbor_UCPC.pkl"}[FLAGS.setting]
+    root = os.path.join(FLAGS.data_root, FLAGS.dataset)
+    f_info  = os.path.join(root, "UP_information.pkl")
+    f_neighbor = os.path.join(root, nei_file)
+    f_train = os.path.join(root, f"{prefix}_training.dat")
+    f_test  = os.path.join(root, f"{prefix}_validation.dat")
+    f_model = os.path.join(root, f"HASMRec_{prefix}_")
+    mode = prefix
 
-        # Print metrics for all N values
-        for N in [2, 5, 10]:
-            print(f"Recall@{N}: {avg_recalls[N]:.4f}, NDCG@{N}: {avg_ndcgs[N]:.4f}")
+    with open(f_info, "rb") as f:
+        info = pickle.load(f)
+    with open(f_neighbor, "rb") as f:
+        nei = pickle.load(f)
+
+    H0, w_e, X_v, m_v, cold_mask, N, M, placeholder = load_hasm_inputs(
+        info, nei, cfg, FLAGS.setting)
+    if placeholder:
+        print("[adapter] WARNING: accessibility tables are zero+mask placeholders. "
+              "Reported numbers are a smoke test, NOT paper results.")
+
+    train_steps, train_list = get_data_list(f_train, cfg.bs)
+    test_steps, test_list = get_data_list(f_test, cfg.bs)
+    print(f"mode: {mode} | train batches: {train_steps} | test queries: {len(test_list)}")
+
+    # trajectories from the TRAINING split only; never from validation/test
+    trajs = {}
+    for u, p, _ in sorted(train_list, key=lambda r: r[2]):
+        trajs.setdefault(int(u), []).append(int(p))
+    data = dict(P_all=np.arange(M, dtype=np.int64), M=M, trajs=trajs)
+
+    model = HASMRec(cfg, N, M).to(device)
+    opt = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()),
+                     lr=cfg.lr, weight_decay=cfg.weight_decay)
+
+    best, wait, best_state = -1.0, 0, None
+    for epoch in range(FLAGS.epochs):
+        model.train()
+        start_time = time.time()
+        tot, nb = 0.0, 0
+        for b in get_batch_instances(train_list, data, cfg, FLAGS.AF, True, True, seed + epoch):
+            opt.zero_grad()
+            _, _, losses, _ = model(b, H0, w_e, X_v, m_v, cold_mask, train=True)
+            losses["total"].backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), FLAGS.clip_norm)
+            opt.step(); tot += losses["total"].item(); nb += 1
+        val = metrics(model, get_batch_instances(test_list, data, cfg, FLAGS.AF, False, False),
+                      H0, w_e, X_v, m_v, cold_mask, cfg)
+        if val["N@10"] > best:
+            best, wait = val["N@10"], 0
+            best_state = {k: v.clone() for k, v in model.state_dict().items()}
+        else:
+            wait += 1
+            if wait >= cfg.patience: break
+        print(f"[{FLAGS.dataset}/{FLAGS.setting}/{FLAGS.AF} seed{seed}] "
+              f"Epoch {epoch+1}/{FLAGS.epochs}, Loss: {tot/max(nb,1):.3f}, "
+              f"valN@10 {val['N@10']:.4f}, Time: {time.time()-start_time:.1f}s")
+
+    model.load_state_dict(best_state)
+    torch.save(best_state, f"{f_model}seed{seed}.pt")
+    res = metrics(model, get_batch_instances(test_list, data, cfg, FLAGS.AF, False, False),
+                  H0, w_e, X_v, m_v, cold_mask, cfg, timing=True)
+    res.update(Q_test=len(test_list))
+    return res
+
+
+if __name__ == '__main__':
+    out = [run_seed(s) for s in range(FLAGS.seed, FLAGS.seed + FLAGS.seeds)]
+    keys = ["R@5", "R@10", "N@5", "N@10", "AWR@5", "AWR@10", "IHR@5", "IHR@10", "rho", "insuff", "Q", "C", "wall"]
+    for k in keys:
+        v = np.array([r[k] for r in out])
+        print(f"{k}: {v.mean():.4f} ± {v.std():.4f}" if k not in ("Q", "C") else f"{k}: {v.mean():.0f}")
