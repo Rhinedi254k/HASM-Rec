@@ -1,344 +1,169 @@
 import torch
 import torch.nn as nn
-import torch.nn.init as init
 import torch.nn.functional as F
-from torch.autograd import Variable
+from collections import Counter
 
-import numpy as np
-import pandas as pd
-from torch.utils.data import Dataset
 device = torch.device("cpu")
 
 
-class HGCAN(nn.Module):
-    # Hypergraph Graph Convolution Attention Network (HGCAN)
-    def __init__(self, embed_size, attention_size):
-        super(HGCAN, self).__init__()
-        self.embed_size = embed_size
-        self.attention_size = attention_size
-        self.attention_layer = nn.Linear(embed_size, attention_size)
-        self.graph_conv_layer = nn.Linear(embed_size, embed_size)
+# M1 AHP
+class AHP(nn.Module):
+    def __init__(self, d_h, d_att):
+        super().__init__()
+        self.W_a = nn.Linear(d_h, d_att)
+        self.w_a = nn.Linear(d_att, 1, bias=False)
 
-    def forward(self, x):
-        # HGCAN operations, involving attention mechanisms and graph convolutions
-        batch_size, seq_len, embed_dim = x.size()
-        attention_scores = F.softmax(self.attention_layer(x), dim=-1)
-        output = torch.bmm(attention_scores.transpose(1, 2), x)
-        output = self.graph_conv_layer(output)
-        return output.squeeze(1)
-#-----------------------------------------------------------------------------------------------------------------------
-class aVGAEAN(nn.Module):
+    def forward(self, H0, w_e, X_v, tau):
+        deg_e = torch.sparse.sum(H0, dim=0).to_dense()                    # d_e(e)
+        x_e = torch.sparse.mm(H0.transpose(0, 1), X_v) / deg_e.clamp(min=1).unsqueeze(-1)  # (1)
+        alpha = torch.sigmoid(self.w_a(F.leaky_relu(self.W_a(x_e)))).squeeze(-1)       # (1)
+        w_ref = w_e * alpha                                                # (2)
+        keep = (alpha >= tau).float()                                       # (3)
+        i, val = H0.indices(), H0.values()
+        H_ref = torch.sparse_coo_tensor(i, val * keep[i[1]], H0.shape).coalesce()
+        Dv = torch.sparse.mm(H_ref, w_ref.unsqueeze(1)).squeeze(-1)        # sum_e w_ref H(v,e)
+        return H_ref, w_ref, Dv, deg_e, alpha
 
-    def __init__(self, embed_size, latent_dim):
-        super(aVGAEAN, self).__init__()
+def hg_norm(H_ref, w_ref, Dv, De):
+    i, val = H_ref.indices(), H_ref.values()
+    dv = Dv[i[0]].clamp(min=1e-8).pow(-0.5)
+    de = De[i[1]].clamp(min=1e-8).pow(-0.5)
+    wv = w_ref[i[1]].clamp(min=1e-8).pow(0.5)
+    return torch.sparse_coo_tensor(i, val * dv * de * wv, H_ref.shape).coalesce()
 
-        # Generator part - adaptive VGAEAN
-        self.encoder = nn.Sequential(
-            nn.Linear(embed_size, embed_size),
-            nn.SELU(),
-            nn.Linear(embed_size, latent_dim * 2)  # Latent space (mu, logvar)
-        )
-        self.decoder = nn.Sequential(
-            nn.Linear(latent_dim, embed_size),
-            nn.SELU(),
-            nn.Linear(embed_size, embed_size)
-        )
-
-        self.hgcan = HGCAN(embed_size, attention_size=embed_size)
-
-        # Discriminator part - based on the encoder-decoder structure
-        self.discriminator = nn.Sequential(
-            nn.Linear(embed_size, 128),
-            nn.SELU(),
-            nn.Linear(128, 1),
-            nn.Sigmoid()
-        )
-
-    def reparameterize(self, mu, logvar):
-        std = torch.exp(0.5 * logvar)  # Standard deviation
-        eps = torch.randn_like(std)    # Random noise
-        return mu + eps * std
-
-    def Q(self, x):
-        # Encoder: generate latent variables (mu, logvar)
-        encoded = self.encoder(x)
-        mu, logvar = encoded[:, :encoded.shape[1] // 2], encoded[:, encoded.shape[1] // 2:]
-        z = self.reparameterize(mu, logvar)
-        reconstruction = self.decoder(z)
-
-        # HGCAN
-        hgcan_output = self.hgcan(reconstruction.unsqueeze(1))
-        disc_output = self.discriminator(hgcan_output)
-        return reconstruction, disc_output, mu, logvar
-
-    def sample_z(self, mu, logvar):
-        return self.reparameterize(mu, logvar)
-
-    def P(self, z):
-        reconstruction = self.decoder(z)
-        return reconstruction
-
-    def adversarial_loss(self, z_real, z_fake):
-        real_loss = torch.mean(torch.log(self.discriminator(z_real) + 1e-8))
-        fake_loss = torch.mean(torch.log(1 - self.discriminator(z_fake) + 1e-8))
-        return -(real_loss + fake_loss)
-#-----------------------------------------------------------------------------------------------------------------------
-
-class GKNN(nn.Module):
-    def __init__(self, embed_size):
-        super(GKNN, self).__init__()
-        self.conv_layer = nn.Conv1d(embed_size, embed_size, kernel_size=3, padding=1)
-
-    def forward(self, x):
-        if x.dim() == 3:
-            x = x.transpose(1, 2)  # Convert to [batch, channels, length]
-        return F.relu(self.conv_layer(x)).transpose(1, 2)
-class DualGNN(torch.nn.Module):
-    def __init__(self, user_size, poi_size, gender_size, age_size, occupation_size, category_size, landmark_size,
-                 facility_size, rating_size, location_size, embed_size, attention_size, dropout):
-        super(DualGNN, self).__init__()
-        self.user_size = user_size
-        self.poi_size = poi_size
-        self.gender_size = gender_size
-        self.age_size = age_size
-        self.occupation_size = occupation_size
-        self.category_size = category_size
-        self.landmark_size = landmark_size
-        self.facility_size = facility_size
-        self.rating_size = rating_size
-        self.location_size = location_size
-        self.embed_size = embed_size
-        self.dropout = dropout
-        self.attention_size = attention_size
-
-        def init_weights(m):
-            if isinstance(m, nn.Linear):
-                nn.init.xavier_uniform(m.weight)
-                if m.bias is not None:
-                    nn.init.constant(m.bias, 0)
-
-        self.user_embed = torch.nn.Embedding(self.user_size, self.embed_size)
-        self.poi_embed = torch.nn.Embedding(self.poi_size, self.embed_size)
-        nn.init.xavier_uniform(self.user_embed.weight)
-        nn.init.xavier_uniform(self.poi_embed.weight)
-
-        self.user_bias = torch.nn.Embedding(self.user_size, 1)
-        self.poi_bias = torch.nn.Embedding(self.poi_size, 1)
-        nn.init.constant(self.user_bias.weight, 0)
-        nn.init.constant(self.poi_bias.weight, 0)
-
-        self.miu = torch.nn.Parameter(torch.zeros(1), requires_grad=True)
-
-        self.gender_embed = torch.nn.Embedding(self.gender_size, self.embed_size)
-        self.gender_embed.weight.data.normal_(0, 0.05)
-        self.age_embed = torch.nn.Embedding(self.age_size, self.embed_size)
-        self.age_embed.weight.data.normal_(0, 0.05)
-        self.occupation_embed = torch.nn.Embedding(self.occupation_size, self.embed_size)
-        self.occupation_embed.weight.data.normal_(0, 0.05)
-
-        self.category_embed = torch.nn.Embedding(self.category_size, self.embed_size)
-        self.category_embed.weight.data.normal_(0, 0.05)
-        self.landmark_embed = torch.nn.Embedding(self.landmark_size, self.embed_size)
-        self.landmark_embed.weight.data.normal_(0, 0.05)
-        self.facility_embed = torch.nn.Embedding(self.facility_size, self.embed_size)
-        self.facility_embed.weight.data.normal_(0, 0.05)
-        self.rating_embed = torch.nn.Embedding(self.rating_size, self.embed_size)
-        self.rating_embed.weight.data.normal_(0, 0.05)
-        self.location_embed = torch.nn.Embedding(self.location_size, self.embed_size)
-        self.location_embed.weight.data.normal_(0, 0.05)
+def neighbor_mean(H_ref, Z):
+    S = torch.sparse.mm(H_ref, torch.sparse.mm(H_ref.transpose(0, 1), Z))
+    one = torch.ones(Z.shape[0], 1, device=Z.device)
+    cnt = torch.sparse.mm(H_ref, torch.sparse.mm(H_ref.transpose(0, 1), one))
+    self_cnt = torch.sparse.sum(H_ref, dim=1).to_dense().unsqueeze(-1)
+    return (S - Z * self_cnt) / (cnt - self_cnt).clamp(min=1.0)
 
 
-        #--------------------------------------------------
-        self.dense_poi_self_biinter = nn.Linear(self.embed_size, self.embed_size)
-        self.dense_poi_self_siinter = nn.Linear(self.embed_size, self.embed_size)
-        self.dense_poi_onehop_biinter = nn.Linear(self.embed_size, self.embed_size)
-        self.dense_poi_onehop_siinter = nn.Linear(self.embed_size, self.embed_size)
-        self.dense_user_self_biinter = nn.Linear(self.embed_size, self.embed_size)
-        self.dense_user_self_siinter = nn.Linear(self.embed_size, self.embed_size)
-        self.dense_user_onehop_biinter = nn.Linear(self.embed_size, self.embed_size)
-        self.dense_user_onehop_siinter = nn.Linear(self.embed_size, self.embed_size)
-        init_weights(self.dense_poi_self_biinter)
-        init_weights(self.dense_poi_self_siinter)
-        init_weights(self.dense_poi_onehop_biinter)
-        init_weights(self.dense_poi_onehop_siinter)
-        init_weights(self.dense_user_self_biinter)
-        init_weights(self.dense_user_self_siinter)
-        init_weights(self.dense_user_onehop_biinter)
-        init_weights(self.dense_user_onehop_siinter)
+# M2: Gated-HGCN
+class GatedHGCN(nn.Module):
+    def __init__(self, d_h, L=2, dropout=0.2):
+        super().__init__()
+        self.Theta = nn.ModuleList([nn.Linear(d_h, d_h, bias=False) for _ in range(L)])
+        self.W_com = nn.Linear(d_h + 1, d_h)
+        self.b_sup = nn.Parameter(torch.tensor(1.0))
+        self.beta_sup = nn.Parameter(torch.tensor(1.0))
+        self.drop = nn.Dropout(dropout)
 
-        self.dense_poi_cate_self = nn.Linear(2 * self.embed_size, self.embed_size)
-        self.dense_poi_cate_hop1 = nn.Linear(2 * self.embed_size, self.embed_size)
-        self.dense_user_cate_self = nn.Linear(2 * self.embed_size, self.embed_size)
-        self.dense_user_cate_hop1 = nn.Linear(2 * self.embed_size, self.embed_size)
-        init_weights(self.dense_poi_cate_self)
-        init_weights(self.dense_poi_cate_hop1)
-        init_weights(self.dense_user_cate_self)
-        init_weights(self.dense_user_cate_hop1)
+    def _prop(self, Hn, Z, l):
+        return F.selu(torch.sparse.mm(Hn, torch.sparse.mm(Hn.transpose(0, 1), self.Theta[l](Z))))
 
-        self.dense_poi_gknn = GKNN(self.embed_size * 2)
-        init_weights(self.dense_poi_gknn)
-        self.dense_poi_gru = nn.GRU(self.embed_size * 2, self.embed_size)
-        init_weights(self.dense_poi_gru)
-        self.dense_user_gknn = GKNN(self.embed_size * 2)
-        init_weights(self.dense_user_gknn)
-        self.dense_user_gru = nn.GRU(self.embed_size * 2, self.embed_size)
+    def _dual_gate(self, H_ref, Z1, m_v, cold_mask):
+        r_v = 1.0 - m_v.mean(-1, keepdim=True)
+        Delta = neighbor_mean(H_ref, Z1)
+        G_com = torch.sigmoid(self.W_com(torch.cat([Z1, r_v], -1)))
+        d_v = (Z1 - Delta).norm(dim=-1, keepdim=True)
+        G_sup = torch.sigmoid(self.b_sup - self.beta_sup * d_v)
+        # [HASM] cold nodes: G_com maximised, G_sup = 1
+        G_com = G_com.clone(); G_sup = G_sup.clone()
+        G_com[cold_mask] = 1.0; G_sup[cold_mask] = 1.0
+        return G_com * Delta + G_sup * Z1
 
-
-        latent_dim = 30  #
-        self.user_vgaean = aVGAEAN(embed_size, latent_dim)
-        self.poi_vgaean = aVGAEAN(embed_size, latent_dim)
-
-        # -------------------------------------------------concat
-        #GKNN+GRU
-        self.FC_pre = nn.Linear(2 * embed_size, 1)
-        init_weights(self.FC_pre)
-
-        self.sigmoid = nn.Sigmoid()
-        self.selu = nn.SELU()
-        self.dropout = nn.Dropout(p=0.2)
-
-    def user_trust_score(self, emb_i, emb_j):
-        # Compute cosine similarity between embeddings
-        trust_score = torch.sum(emb_i * emb_j, dim=-1) / (torch.norm(emb_i, dim=-1) * torch.norm(emb_j, dim=-1) + 1e-8)
-        return trust_score
-
-    def feat_interaction(self, feature_embedding, fun_bi, fun_si, dimension):
-        summed_features_emb_square = (torch.sum(feature_embedding, dim=dimension)).pow(2)
-        squared_sum_features_emb = torch.sum(feature_embedding.pow(2), dim=dimension)
-        deep_fm = 0.5 * (summed_features_emb_square - squared_sum_features_emb)
-        deep_fm = self.selu(fun_bi(deep_fm))
-        bias_fm = self.selu(fun_si(feature_embedding.sum(dim=dimension)))
-        nfm = deep_fm + bias_fm
-        return nfm
-
-    def forward(self, user, poi, user_self_cate, user_onehop_id, user_onehop_cate, poi_self_cate, poi_self_landmark,
-                poi_self_facility, poi_self_rating, poi_self_location, poi_onehop_id, poi_onehop_cate,
-                poi_onehop_landmark,
-                poi_onehop_facility, poi_onehop_rating, poi_onehop_location, mode='training'):
+    def forward(self, H_ref, w_ref, Dv, De, X_v, m_v, cold_mask, two_views=True):
+        Hn = hg_norm(H_ref, w_ref, Dv, De)
+        Z = self._prop(Hn, X_v, 0)
+        stab = X_v.new_zeros(())
+        if two_views:
+            Za = self._prop(Hn, X_v * self.drop(torch.ones_like(X_v)), 0)
+            Zb = self._prop(Hn, X_v * self.drop(torch.ones_like(X_v)), 0)
+            stab = (Za - Zb).pow(2).sum(-1).mean()
+        Z = self._dual_gate(H_ref, Z, m_v, cold_mask)
+        Z = self._prop(Hn, Z, 1)
+        cold_emb = F.selu(self.Theta[0](X_v[cold_mask]))
+        Z_hat = Z.clone()
+        Z_hat[cold_mask] = cold_emb
+        return Z_hat, stab
 
 
-        uids_list = user.to(device)
-        sids_list = poi.to(device)
-        # Initialize embeddings for users and POIs
-        user_embedding = self.user_embed(torch.autograd.Variable(uids_list))
-        poi_embedding = self.poi_embed(torch.autograd.Variable(sids_list))
+# M3: A2-Mamba + AGU
+class A2Mamba(nn.Module):
+    def __init__(self, d_h, dropout=0.2):
+        super().__init__()
+        self.psi = nn.Linear(6, d_h)
+        self.W_x = nn.Linear(2 * d_h, d_h)
+        self.W_g = nn.Linear(3, d_h)
+        self.W_h = nn.Linear(d_h, d_h)
+        self.dt_proj = nn.Linear(d_h, d_h)
+        self.B_proj = nn.Linear(d_h, d_h)
+        self.C_proj = nn.Linear(d_h, d_h)
+        self.in_proj = nn.Linear(d_h, d_h)
+        self.A_log = nn.Parameter(torch.randn(d_h))
+        self.b_y = nn.Parameter(torch.zeros(d_h))
+        self.drop = nn.Dropout(dropout)
 
-        # Assign user and POI embeddings based on mode
-        if mode == 'training' or mode == 'Warm':  # Warm-start
-            user_embedding = self.user_embed(torch.autograd.Variable(uids_list))
-            poi_embedding = self.poi_embed(torch.autograd.Variable(sids_list))
-        if mode == 'Pcold': # POI cold-start
-            user_embedding = self.user_embed(torch.autograd.Variable(uids_list))
-        if mode == 'Ucold':  # User Cold-start
-            poi_embedding = self.poi_embed(torch.autograd.Variable(sids_list))
+    def forward(self, Z_u, Z_p_all, seq_poi, A_p_seq, A_seq_mask, A_u_p_t_t, seq_mask):
+        if A_seq_mask is None:
+            A_seq_mask = torch.ones_like(A_p_seq)
+        x_t = self.W_x(torch.cat([Z_p_all[seq_poi], self.psi(torch.cat([A_p_seq, A_seq_mask], -1))], -1))
+        g_t = torch.sigmoid(self.W_g(A_u_p_t_t))
+        xt = self.drop(x_t * g_t) * seq_mask.unsqueeze(-1)
+        h = self.W_h(Z_u)
+        dt = F.softplus(self.dt_proj(xt)) * seq_mask.unsqueeze(-1)
+        A_bar = torch.exp(-dt * F.softplus(self.A_log))
+        B_bar = dt * self.B_proj(xt)
+        C_t = self.C_proj(xt)
+        u_t = self.in_proj(xt)
+        ys = []
+        for t in range(xt.shape[1]):
+            h = A_bar[:, t] * h + B_bar[:, t] * u_t[:, t]
+            ys.append(C_t[:, t] * h + self.b_y)
+        y_t = torch.stack(ys, 1)
+        return h, y_t
 
-        batch_size = poi_self_cate.shape[0]
-        cate_size = poi_self_cate.shape[1]
-        landmark_size = poi_self_landmark.shape[1]
-        facility_size = poi_self_facility.shape[1]
-        rating_size = poi_self_rating.shape[1]
-        location_size = poi_self_location.shape[1]
-        user_onehop_size = user_onehop_id.shape[1]
-        poi_onehop_size = poi_onehop_id.shape[1]
 
-        #------------------------------------------DualGNN-poi
-        # N=2
-        poi_onehop_id = self.poi_embed(Variable(poi_onehop_id))
+# M4: Feasibility Rec
+class FeasibilityScorer(nn.Module):
+    def __init__(self, d_h, lam_s, lam_d, alpha, beta, delta=0.5):
+        super().__init__()
+        self.lam_s = nn.Parameter(torch.tensor(lam_s))
+        self.lam_d = nn.Parameter(torch.tensor(lam_d))
+        self.head = nn.Sequential(nn.Linear(2 * d_h + 3, d_h), nn.ReLU(), nn.Linear(d_h, 1))
+        self.alpha, self.beta, self.delta = alpha, beta, delta
 
-        poi_onehop_cate = self.category_embed(Variable(poi_onehop_cate).view(-1, cate_size)).view(batch_size,poi_onehop_size,cate_size, -1)
-        poi_onehop_landmark = self.landmark_embed(Variable(poi_onehop_landmark).view(-1, landmark_size)).view(batch_size, poi_onehop_size, landmark_size, -1)
-        poi_onehop_facility = self.facility_embed(Variable(poi_onehop_facility).view(-1, facility_size)).view(batch_size, poi_onehop_size, facility_size, -1)
-        poi_onehop_rating = self.rating_embed(Variable(poi_onehop_rating).view(-1, rating_size)).view(batch_size, poi_onehop_size, rating_size, -1)
-        poi_onehop_location = self.location_embed(Variable(poi_onehop_location).view(-1, location_size)).view(batch_size, poi_onehop_size, location_size, -1)
+    def forward(self, Z_u, Z_p_all, poi_cand, h_T, A_u_p_t, I_ac,
+                pos_idx=0, y_ac=None, stab=None):
+        Ze = Z_p_all[poi_cand]
+        S_sc = (Z_u.unsqueeze(1) * Ze).sum(-1)
+        S_dc = (h_T.unsqueeze(1) * Ze).sum(-1)
+        s = self.lam_s * S_sc + self.lam_d * S_dc
+        s_hard = s.masked_fill(I_ac == 0, -1e9)
+        pred = F.softmax(s_hard, dim=-1)
+        zu = Z_u.unsqueeze(1).expand_as(Ze)
+        q = torch.sigmoid(self.head(torch.cat([zu, Ze, A_u_p_t], -1))).squeeze(-1)
+        losses = {"rec": -torch.log(pred[:, pos_idx] + 1e-8).sum()}
+        losses["ac"] = (F.binary_cross_entropy(q, y_ac, reduction="sum")
+                        if y_ac is not None else q.new_zeros(()))
+        losses["stab"] = stab if stab is not None else q.new_zeros(())
+        losses["total"] = (losses["rec"] + self.alpha * losses["stab"]
+                           + self.beta * losses["ac"])
+        return pred, q, losses
 
-        poi_onehop_feature = torch.cat([poi_onehop_cate, poi_onehop_landmark, poi_onehop_facility, poi_onehop_rating, poi_onehop_location], dim=2)
-        poi_onehop_embed = self.dense_poi_cate_hop1(torch.cat([self.feat_interaction(poi_onehop_feature, self.dense_poi_onehop_biinter,  self.dense_poi_onehop_siinter, dimension=2), poi_onehop_id], dim=-1))
 
-        # N=1
-        poi_self_cate = self.category_embed(Variable(poi_self_cate))
-        poi_self_landmark = self.landmark_embed(Variable(poi_self_landmark))
-        poi_self_facility = self.facility_embed(Variable(poi_self_facility))
-        poi_self_rating = self.rating_embed(Variable(poi_self_rating))
-        poi_self_location = self.location_embed(Variable(poi_self_location))
+# HASM-Rec
+class HASMRec(nn.Module):
+    def __init__(self, cfg, N, M):
+        super().__init__()
+        self.cfg, self.N, self.M = cfg, N, M
+        self.ahp = AHP(cfg.d_h, cfg.d_h)
+        self.hgcn = GatedHGCN(cfg.d_h, L=cfg.L, dropout=cfg.dropout)
+        self.mamba = A2Mamba(cfg.d_h, dropout=cfg.dropout)
+        self.scorer = FeasibilityScorer(cfg.d_h, cfg.lam_s, cfg.lam_d,
+                                        cfg.alpha, cfg.beta, cfg.delta)
 
-        poi_self_feature = torch.cat(
-            [poi_self_cate, poi_self_landmark, poi_self_facility, poi_self_rating, poi_self_location], dim=1)
-        poi_self_feature = self.feat_interaction(poi_self_feature, self.dense_poi_self_biinter,
-                                                  self.dense_poi_self_siinter, dimension=1)
-
-        if mode == 'Pcold':
-            _, _, poi_mu, poi_var = self.poi_vgaean.Q(poi_self_feature)
-            poi_z = self.poi_vgaean.sample_z(poi_mu, poi_var)
-            poi_embedding = self.poi_vgaean.P(poi_z)
-        poi_self_embed = self.dense_poi_cate_self(torch.cat([poi_self_feature, poi_embedding], dim=-1))
-
-        poi_gknn = self.sigmoid(self.dense_poi_gknn(torch.cat([poi_self_embed.unsqueeze(1).repeat(1, poi_onehop_size, 1), poi_onehop_embed], dim=-1)))
-        poi_gknn = poi_gknn[:, :, :self.embed_size]
-        gru_input = torch.cat([poi_self_embed, poi_onehop_embed.mean(dim=1)], dim=-1).unsqueeze(0)
-        gru_output, _ = self.dense_poi_gru(gru_input)
-        poi_gru = self.sigmoid(gru_output.squeeze(0))
-
-        poi_onehop_embed_final = (poi_onehop_embed * poi_gknn).mean(1)
-        poi_self_embed = (1 - poi_gru) * poi_self_embed
-
-        poi_gcn_embed = self.selu(poi_self_embed + poi_onehop_embed_final)  # [batch, embed]
-
-        #----------------------------------------------DualGNN-user
-        # N=2
-        user_onehop_id = self.user_embed(Variable(user_onehop_id))
-
-        user_onehop_gender_emb = self.gender_embed(Variable(user_onehop_cate[:, :, 0]))
-        user_onehop_age_emb = self.age_embed(Variable(user_onehop_cate[:, :, 1]))
-        user_onehop_occupation_emb = self.occupation_embed(Variable(user_onehop_cate[:, :, 2]))
-
-        user_onehop_feat = torch.cat([user_onehop_gender_emb.unsqueeze(2), user_onehop_age_emb.unsqueeze(2),
-                                      user_onehop_occupation_emb.unsqueeze(2)], dim=2)
-        user_onehop_embed = self.dense_user_cate_hop1(torch.cat([self.feat_interaction(user_onehop_feat, self.dense_user_onehop_biinter, self.dense_user_onehop_siinter, dimension=2), user_onehop_id], dim=-1))
-
-        # N=1
-        user_gender_emb = self.gender_embed(Variable(user_self_cate[:, 0]))
-        user_age_emb = self.age_embed(Variable(user_self_cate[:, 1]))
-        user_occupation_emb = self.occupation_embed(Variable(user_self_cate[:, 2]))
-
-        user_self_feature = torch.cat([user_gender_emb.unsqueeze(1), user_age_emb.unsqueeze(1), user_occupation_emb.unsqueeze(1)], dim=1)
-        user_self_feature = self.feat_interaction(user_self_feature, self.dense_user_self_biinter,  self.dense_user_onehop_siinter, dimension=1)
-
-        if mode == 'Ucold':
-            _, _, user_mu, user_var = self.poi_vgaean.Q(poi_self_feature)
-            user_z = self.user_vgaean.sample_z(user_mu, user_var)
-            user_embedding = self.user_vgaean.P(user_z)
-        user_self_embed = self.dense_user_cate_self(torch.cat([user_self_feature, user_embedding], dim=-1))
-
-        user_gknn = self.sigmoid(self.dense_user_gknn(torch.cat([user_self_embed.unsqueeze(1).repeat(1, user_onehop_size, 1), user_onehop_embed],dim=-1)))
-        user_gknn = user_gknn[:, :, :self.embed_size]
-        gru_input_u = torch.cat([user_self_embed, user_onehop_embed.mean(dim=1)], dim=-1).unsqueeze(0)
-        gru_output_u, _ = self.dense_user_gru(gru_input_u)
-        user_gru = self.sigmoid(gru_output_u.squeeze(0))
-        user_onehop_embed_final = (user_onehop_embed * user_gknn).mean(dim=1)
-        user_self_embed = (1 - user_gru) * user_self_embed
-
-        user_gcn_embed = self.selu(user_self_embed + user_onehop_embed_final)
-
-        #--------------------------------------------------norm
-        _, _, poi_mu, poi_var = self.poi_vgaean.Q(poi_self_feature)
-        poi_z = self.poi_vgaean.sample_z(poi_mu, poi_var)
-        poi_preference_sample = self.poi_vgaean.P(poi_z)
-
-        _, _, user_mu, user_var = self.poi_vgaean.Q(poi_self_feature)
-        user_z = self.user_vgaean.sample_z(user_mu, user_var)
-        user_preference_sample = self.user_vgaean.P(user_z)
-
-        recon_loss = torch.norm(poi_preference_sample - poi_embedding) + torch.norm(user_preference_sample - user_embedding)
-        kl_loss = torch.mean(0.5 * torch.sum(torch.exp(poi_z) + poi_mu ** 2 - 1. - poi_var, 1)) + \
-                  torch.mean(0.5 * torch.sum(torch.exp(user_z) + user_mu ** 2 - 1. - user_var, 1))
-        adv_loss = self.poi_vgaean.adversarial_loss(user_z, poi_z)
-
-        # --------------------------------------------Recommendation
-        bu = self.user_bias(Variable(uids_list))
-        bi = self.poi_bias(Variable(sids_list))
-        tmp = torch.cat([user_gcn_embed, poi_gcn_embed], dim=1)
-        trust_scores = self.user_trust_score(user_gcn_embed, poi_gcn_embed)
-        pred = self.FC_pre(tmp) + (user_gcn_embed * poi_gcn_embed).sum(1, keepdim=True) + bu + bi + (self.miu).repeat(batch_size, 1)
-        pred += trust_scores.unsqueeze(1)
-
-        return pred.squeeze(), recon_loss, kl_loss, adv_loss
+    def forward(self, batch, H0, w_e, X_v, m_v, cold_mask, train=True):
+        H_ref, w_ref, Dv, De, alpha = self.ahp(H0, w_e, X_v, self.cfg.tau)
+        Z_hat, stab = self.hgcn(H_ref, w_ref, Dv, De, X_v, m_v, cold_mask, two_views=train)
+        Z_u_all, Z_p_all = Z_hat[:self.N], Z_hat[self.N:]
+        Z_u = Z_u_all[batch["user"]]
+        h_T, y_t = self.mamba(Z_u, Z_p_all, batch["seq_poi"], batch["A_p_seq"],
+                              batch.get("A_seq_mask"), batch["A_u_p_t_t"], batch["seq_mask"])
+        pred, q, losses = self.scorer(Z_u, Z_p_all, batch["poi_cand"], h_T,
+                                      batch["A_u_p_t"], batch["I_ac"],
+                                      pos_idx=batch.get("pos_idx", 0),
+                                      y_ac=batch.get("y_ac") if train else None,
+                                      stab=stab if train else None)
+        return pred, q, losses, {"alpha": alpha, "H_ref": H_ref, "h_T": h_T, "y_t": y_t}
