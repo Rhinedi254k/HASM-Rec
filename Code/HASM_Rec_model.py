@@ -5,8 +5,37 @@ from collections import Counter
 
 device = torch.device("cpu")
 
+def build_initial_hypergraph(phi, trajs, N, M, cfg, train_poi, device=device):
+    phi = torch.as_tensor(phi, dtype=torch.float, device=device)
+    pn = F.normalize(phi, dim=-1)
+    sim = pn @ pn.t()
+    sim.fill_diagonal_(-1.0)
+    edges = []
+    for i in range(M):
+        k = min(cfg.TopK, M - 1)
+        if k <= 0:
+            continue
+        vals, idx = torch.topk(sim[i], k)
+        keep = idx[vals >= cfg.tau_s].tolist()
+        edges.append([N + i] + [N + j for j in keep])
+    windows = [(u, tuple(tr[r:r + cfg.win]))
+               for u, tr in trajs.items() for r in range(len(tr) - cfg.win + 1)]
+    cnt = Counter(w for _, w in windows)
+    cmax = max(cnt.values()) if cnt else 1
+    for u, win in windows:
+        if (cnt[win] / cmax) >= cfg.tau_b:
+            edges.append([u] + [N + p for p in win])
+    rows, cols = [], []
+    for e, nodes in enumerate(edges):
+        for v in set(nodes):
+            rows.append(v); cols.append(e)
+    idx = torch.tensor([rows, cols], dtype=torch.long, device=device)
+    H0 = torch.sparse_coo_tensor(idx, torch.ones(len(rows), device=device),
+                                 (N + M, max(len(edges), 1))).coalesce()
+    return H0, torch.ones(max(len(edges), 1), device=device)
 
-# M1 AHP
+
+# M1 refinement
 class AHP(nn.Module):
     def __init__(self, d_h, d_att):
         super().__init__()
@@ -14,15 +43,16 @@ class AHP(nn.Module):
         self.w_a = nn.Linear(d_att, 1, bias=False)
 
     def forward(self, H0, w_e, X_v, tau):
-        deg_e = torch.sparse.sum(H0, dim=0).to_dense()                    # d_e(e)
-        x_e = torch.sparse.mm(H0.transpose(0, 1), X_v) / deg_e.clamp(min=1).unsqueeze(-1)  # (1)
-        alpha = torch.sigmoid(self.w_a(F.leaky_relu(self.W_a(x_e)))).squeeze(-1)       # (1)
-        w_ref = w_e * alpha                                                # (2)
-        keep = (alpha >= tau).float()                                       # (3)
+        deg_e = torch.sparse.sum(H0, dim=0).to_dense()
+        x_e = torch.sparse.mm(H0.transpose(0, 1), X_v) / deg_e.clamp(min=1).unsqueeze(-1)
+        alpha = torch.sigmoid(self.w_a(F.leaky_relu(self.W_a(x_e)))).squeeze(-1)
+        w_ref = w_e * alpha
+        keep = (alpha >= tau).float()
         i, val = H0.indices(), H0.values()
         H_ref = torch.sparse_coo_tensor(i, val * keep[i[1]], H0.shape).coalesce()
-        Dv = torch.sparse.mm(H_ref, w_ref.unsqueeze(1)).squeeze(-1)        # sum_e w_ref H(v,e)
+        Dv = torch.sparse.mm(H_ref, w_ref.unsqueeze(1)).squeeze(-1)
         return H_ref, w_ref, Dv, deg_e, alpha
+
 
 def hg_norm(H_ref, w_ref, Dv, De):
     i, val = H_ref.indices(), H_ref.values()
@@ -30,6 +60,7 @@ def hg_norm(H_ref, w_ref, Dv, De):
     de = De[i[1]].clamp(min=1e-8).pow(-0.5)
     wv = w_ref[i[1]].clamp(min=1e-8).pow(0.5)
     return torch.sparse_coo_tensor(i, val * dv * de * wv, H_ref.shape).coalesce()
+
 
 def neighbor_mean(H_ref, Z):
     S = torch.sparse.mm(H_ref, torch.sparse.mm(H_ref.transpose(0, 1), Z))
@@ -58,7 +89,6 @@ class GatedHGCN(nn.Module):
         G_com = torch.sigmoid(self.W_com(torch.cat([Z1, r_v], -1)))
         d_v = (Z1 - Delta).norm(dim=-1, keepdim=True)
         G_sup = torch.sigmoid(self.b_sup - self.beta_sup * d_v)
-        # [HASM] cold nodes: G_com maximised, G_sup = 1
         G_com = G_com.clone(); G_sup = G_sup.clone()
         G_com[cold_mask] = 1.0; G_sup[cold_mask] = 1.0
         return G_com * Delta + G_sup * Z1
@@ -79,13 +109,13 @@ class GatedHGCN(nn.Module):
         return Z_hat, stab
 
 
-# M3: A2-Mamba + AGU
+# M3: selective state-space encoder
 class A2Mamba(nn.Module):
     def __init__(self, d_h, dropout=0.2):
         super().__init__()
         self.psi = nn.Linear(6, d_h)
-        self.W_x = nn.Linear(2 * d_h, d_h)
         self.W_g = nn.Linear(3, d_h)
+        self.W_x = nn.Linear(d_h, d_h)
         self.W_h = nn.Linear(d_h, d_h)
         self.dt_proj = nn.Linear(d_h, d_h)
         self.B_proj = nn.Linear(d_h, d_h)
@@ -95,12 +125,9 @@ class A2Mamba(nn.Module):
         self.b_y = nn.Parameter(torch.zeros(d_h))
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, Z_u, Z_p_all, seq_poi, A_p_seq, A_seq_mask, A_u_p_t_t, seq_mask):
-        if A_seq_mask is None:
-            A_seq_mask = torch.ones_like(A_p_seq)
-        x_t = self.W_x(torch.cat([Z_p_all[seq_poi], self.psi(torch.cat([A_p_seq, A_seq_mask], -1))], -1))
-        g_t = torch.sigmoid(self.W_g(A_u_p_t_t))
-        xt = self.drop(x_t * g_t) * seq_mask.unsqueeze(-1)
+    def forward(self, Z_u, Z_p_all, seq_poi, seq_mask):
+        x_t = self.W_x(Z_p_all[seq_poi])
+        xt = self.drop(x_t) * seq_mask.unsqueeze(-1)
         h = self.W_h(Z_u)
         dt = F.softplus(self.dt_proj(xt)) * seq_mask.unsqueeze(-1)
         A_bar = torch.exp(-dt * F.softplus(self.A_log))
@@ -111,39 +138,38 @@ class A2Mamba(nn.Module):
         for t in range(xt.shape[1]):
             h = A_bar[:, t] * h + B_bar[:, t] * u_t[:, t]
             ys.append(C_t[:, t] * h + self.b_y)
-        y_t = torch.stack(ys, 1)
-        return h, y_t
+        return h, torch.stack(ys, 1)
 
 
-# M4: Feasibility Rec
+# M4: fusion
 class FeasibilityScorer(nn.Module):
-    def __init__(self, d_h, lam_s, lam_d, alpha, beta, delta=0.5):
+    def __init__(self, d_h, lam_s, lam_d, alpha, beta=0.0, delta=0.5):
         super().__init__()
         self.lam_s = nn.Parameter(torch.tensor(lam_s))
         self.lam_d = nn.Parameter(torch.tensor(lam_d))
         self.head = nn.Sequential(nn.Linear(2 * d_h + 3, d_h), nn.ReLU(), nn.Linear(d_h, 1))
-        self.alpha, self.beta, self.delta = alpha, beta, delta
+        self.alpha = alpha
+        self.beta, self.delta = beta, delta
 
-    def forward(self, Z_u, Z_p_all, poi_cand, h_T, A_u_p_t, I_ac,
-                pos_idx=0, y_ac=None, stab=None):
+    def forward(self, Z_u, Z_p_all, poi_cand, h_T, pos_idx=0, stab=None):
         Ze = Z_p_all[poi_cand]
         S_sc = (Z_u.unsqueeze(1) * Ze).sum(-1)
         S_dc = (h_T.unsqueeze(1) * Ze).sum(-1)
         s = self.lam_s * S_sc + self.lam_d * S_dc
-        s_hard = s.masked_fill(I_ac == 0, -1e9)
-        pred = F.softmax(s_hard, dim=-1)
-        zu = Z_u.unsqueeze(1).expand_as(Ze)
-        q = torch.sigmoid(self.head(torch.cat([zu, Ze, A_u_p_t], -1))).squeeze(-1)
+        pred = F.softmax(s, dim=-1)
         losses = {"rec": -torch.log(pred[:, pos_idx] + 1e-8).sum()}
-        losses["ac"] = (F.binary_cross_entropy(q, y_ac, reduction="sum")
-                        if y_ac is not None else q.new_zeros(()))
-        losses["stab"] = stab if stab is not None else q.new_zeros(())
-        losses["total"] = (losses["rec"] + self.alpha * losses["stab"]
-                           + self.beta * losses["ac"])
-        return pred, q, losses
+        losses["stab"] = stab if stab is not None else pred.new_zeros(())
+        losses["ac"] = pred.new_zeros(())            # L_ac disabled
+        losses["total"] = losses["rec"] + self.alpha * losses["stab"]
+        return pred, losses
 
+    def score_full(self, Z_u, Z_p_all, h_T, poi_cand, topN=10):
+        s_all = self.lam_s * (Z_u @ Z_p_all.T) + self.lam_d * (h_T @ Z_p_all.T)
+        s = torch.gather(s_all, 1, poi_cand)
+        pred = F.softmax(s, dim=-1)
+        tk = torch.topk(pred, topN, dim=-1).indices
+        return pred, tk
 
-# HASM-Rec
 class HASMRec(nn.Module):
     def __init__(self, cfg, N, M):
         super().__init__()
@@ -152,18 +178,38 @@ class HASMRec(nn.Module):
         self.hgcn = GatedHGCN(cfg.d_h, L=cfg.L, dropout=cfg.dropout)
         self.mamba = A2Mamba(cfg.d_h, dropout=cfg.dropout)
         self.scorer = FeasibilityScorer(cfg.d_h, cfg.lam_s, cfg.lam_d,
-                                        cfg.alpha, cfg.beta, cfg.delta)
+                                        cfg.alpha, getattr(cfg, "beta", 0.0),
+                                        getattr(cfg, "delta", 0.5))
+
+    def _encode(self, H0, w_e, X_v, m_v, cold_mask, two_views):
+        H_ref, w_ref, Dv, De, alpha = self.ahp(H0, w_e, X_v, self.cfg.tau)
+        Z_hat, stab = self.hgcn(H_ref, w_ref, Dv, De, X_v, m_v, cold_mask,
+                                two_views=two_views)
+        return Z_hat[:self.N], Z_hat[self.N:], stab, alpha
 
     def forward(self, batch, H0, w_e, X_v, m_v, cold_mask, train=True):
-        H_ref, w_ref, Dv, De, alpha = self.ahp(H0, w_e, X_v, self.cfg.tau)
-        Z_hat, stab = self.hgcn(H_ref, w_ref, Dv, De, X_v, m_v, cold_mask, two_views=train)
-        Z_u_all, Z_p_all = Z_hat[:self.N], Z_hat[self.N:]
+        Z_u_all, Z_p_all, stab, alpha = self._encode(H0, w_e, X_v, m_v,
+                                                     cold_mask, two_views=train)
         Z_u = Z_u_all[batch["user"]]
-        h_T, y_t = self.mamba(Z_u, Z_p_all, batch["seq_poi"], batch["A_p_seq"],
-                              batch.get("A_seq_mask"), batch["A_u_p_t_t"], batch["seq_mask"])
-        pred, q, losses = self.scorer(Z_u, Z_p_all, batch["poi_cand"], h_T,
-                                      batch["A_u_p_t"], batch["I_ac"],
-                                      pos_idx=batch.get("pos_idx", 0),
-                                      y_ac=batch.get("y_ac") if train else None,
-                                      stab=stab if train else None)
-        return pred, q, losses, {"alpha": alpha, "H_ref": H_ref, "h_T": h_T, "y_t": y_t}
+        h_T, y_t = self.mamba(Z_u, Z_p_all, batch["seq_poi"], batch["seq_mask"])
+        pred, losses = self.scorer(Z_u, Z_p_all, batch["poi_cand"], h_T,
+                                   pos_idx=batch.get("pos_idx", 0),
+                                   stab=stab if train else None)
+        return pred, losses, {"alpha": alpha, "h_T": h_T, "y_t": y_t}
+
+    def encode_eval(self, H0, w_e, X_v, m_v, cold_mask):
+        with torch.no_grad():
+            return self._encode(H0, w_e, X_v, m_v, cold_mask, two_views=False)[:2]
+
+    def eval_forward(self, b, Z_u_all, Z_p_all, m_v, topN=10):
+        with torch.no_grad():
+            Z_u = Z_u_all[b["user"]]
+            h_T, _ = self.mamba(Z_u, Z_p_all, b["seq_poi"], b["seq_mask"])
+            pred, tk = self.scorer.score_full(Z_u, Z_p_all, h_T, b["poi_cand"], topN)
+            cand = torch.gather(b["poi_cand"], 1, tk)
+            Ze = Z_p_all[cand]
+            zu = Z_u.unsqueeze(1).expand_as(Ze)
+            ctx = m_v[self.N + cand]
+            q = torch.sigmoid(self.scorer.head(
+                torch.cat([zu, Ze, ctx], -1))).squeeze(-1)
+            return pred, tk, q
